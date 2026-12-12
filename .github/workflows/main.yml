@@ -1,0 +1,144 @@
+
+name: Build REDLINE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Baixar arquivos
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Encontrar ZIP do REDLINE
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE
+
+          $zips = @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.zip' |
+            Where-Object {
+              $_.FullName -notmatch '[\\/](\.git|node_modules|build-src)[\\/]'
+            })
+
+          Write-Host "ZIPs encontrados no repositorio:"
+          $zips | ForEach-Object {
+            Write-Host $_.FullName
+          }
+
+          $zip = $zips |
+            Where-Object {
+              $_.Name -ieq 'optimax-game-center-windows-project.zip'
+            } |
+            Select-Object -First 1
+
+          if (-not $zip) {
+            $candidates = @(
+              $zips | Where-Object {
+                $_.Name -match '(?i)(redline|optimax|game.center)'
+              }
+            )
+
+            if ($candidates.Count -eq 1) {
+              $zip = $candidates[0]
+            }
+            elseif ($candidates.Count -eq 0 -and $zips.Count -eq 1) {
+              $zip = $zips[0]
+            }
+            else {
+              Write-Host "Arquivos candidatos encontrados:"
+              $candidates | ForEach-Object {
+                Write-Host $_.FullName
+              }
+              throw "Nao foi possivel identificar um unico ZIP do REDLINE. Confira os arquivos listados."
+            }
+          }
+
+          Write-Host "Projeto selecionado: $($zip.FullName)"
+
+          $destination = Join-Path $root 'build-src'
+
+          if (Test-Path $destination) {
+            Remove-Item $destination -Recurse -Force
+          }
+
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $destination -Force
+
+          $packages = @(Get-ChildItem -LiteralPath $destination -Recurse -File -Filter 'package.json')
+
+          $matches = @()
+
+          foreach ($pkg in $packages) {
+            try {
+              $data = Get-Content -LiteralPath $pkg.FullName -Raw | ConvertFrom-Json
+
+              if (
+                $data.name -eq 'redline-performance' -and
+                $data.main -eq 'electron/main.cjs' -and
+                $data.scripts.'dist:win'
+              ) {
+                $matches += $pkg
+              }
+            }
+            catch {
+              continue
+            }
+          }
+
+          if ($matches.Count -ne 1) {
+            throw "Estrutura do REDLINE invalida ou ambigua. Nao encontrei exatamente um package.json valido."
+          }
+
+          $projectDir = Split-Path $matches[0].FullName -Parent
+
+          Add-Content -Path $env:GITHUB_ENV -Value "REDLINE_PROJECT_DIR=$projectDir"
+
+          Write-Host "Projeto validado: $projectDir"
+
+      - name: Instalar dependencias e compilar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm install --no-audit --no-fund
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Falha na instalacao das dependencias."
+            }
+
+            npm run dist:win
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Falha na compilacao do REDLINE."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Disponibilizar executavel
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-Windows
+          path: build-src/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
